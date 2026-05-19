@@ -22,6 +22,37 @@ using namespace uhd;
 using namespace uhd::transport;
 
 /***********************************************************************
+ * [PHASE3-FDPORT P1] Android raw-fd state
+ *
+ * On Android the app hands UHD a single pre-opened USB file descriptor
+ * (no bus enumeration is possible without root). One fd per process,
+ * which also matches UHD's device::make weak_ptr-cache single-device
+ * assumption. The fork threaded fd/usbfs through a widened public
+ * vid_pid_pair_t tuple + a fork-only libusb_open2; this forward-port
+ * instead keeps the public ABI clean and uses the standard upstream
+ * libusb_wrap_sys_device path (libusb >= 1.0.23, modern init_context
+ * NO_DEVICE_DISCOVERY form, libusb >= 1.0.27).
+ **********************************************************************/
+namespace {
+int g_android_fd                = -1;
+std::string g_android_usbfs_path = "";
+} // namespace
+
+void usb_device_handle::set_android_fd(int fd, const std::string& usbfs_path)
+{
+    g_android_fd         = fd;
+    g_android_usbfs_path = usbfs_path;
+}
+int usb_device_handle::get_android_fd()
+{
+    return g_android_fd;
+}
+std::string usb_device_handle::get_android_usbfs_path()
+{
+    return g_android_usbfs_path;
+}
+
+/***********************************************************************
  * libusb session
  **********************************************************************/
 libusb::session::~session(void)
@@ -34,7 +65,18 @@ class libusb_session_impl : public libusb::session
 public:
     libusb_session_impl(void)
     {
-        UHD_ASSERT_THROW(libusb_init(&_context) == 0);
+        // [PHASE3-FDPORT P3] Android: disable device discovery so the
+        // context never probes the (root-only) USB bus; we will wrap the
+        // app-provided fd explicitly. Modern libusb_init_context form
+        // (libusb >= 1.0.27); fd is set before the global session is
+        // first created (b200 device_addr parse, see b200_impl.cpp).
+        if (usb_device_handle::get_android_fd() >= 0) {
+            const struct libusb_init_option opts[] = {
+                {LIBUSB_OPTION_NO_DEVICE_DISCOVERY, {0}}};
+            UHD_ASSERT_THROW(libusb_init_context(&_context, opts, 1) == 0);
+        } else {
+            UHD_ASSERT_THROW(libusb_init(&_context) == 0);
+        }
 #if LIBUSB_API_VERSION >= 0x01000106
         libusb_set_option(_context,
             LIBUSB_OPTION_LOG_LEVEL,
@@ -142,6 +184,18 @@ public:
         _dev     = dev;
     }
 
+    // [PHASE3-FDPORT P2] Android: device derived from a wrapped fd. The
+    // libusb_device* comes from libusb_get_device(wrapped_handle) and is
+    // owned by that handle (no extra ref taken => must not be unref'd
+    // here). The pre-opened handle is adopted downstream instead of
+    // re-opening via libusb_open.
+    libusb_device_impl(libusb_device* dev, libusb_device_handle* sys_handle)
+    {
+        _session    = libusb::session::get_global_session();
+        _dev        = dev;
+        _sys_handle = sys_handle;
+    }
+
     ~libusb_device_impl(void) override;
 
     libusb_device* get(void) const override
@@ -149,14 +203,23 @@ public:
         return _dev;
     }
 
+    libusb_device_handle* get_sys_handle(void) const override
+    {
+        return _sys_handle;
+    }
+
 private:
     libusb::session::sptr _session; // always keep a reference to session
     libusb_device* _dev;
+    libusb_device_handle* _sys_handle = nullptr; // [PHASE3-FDPORT P2]
 };
 
 libusb_device_impl::~libusb_device_impl(void)
 {
-    libusb_unref_device(this->get());
+    // [PHASE3-FDPORT P2] wrapped-fd devices are owned by their handle.
+    if (_sys_handle == nullptr) {
+        libusb_unref_device(this->get());
+    }
 }
 
 /***********************************************************************
@@ -299,7 +362,15 @@ public:
     libusb_device_handle_impl(libusb::device::sptr dev)
     {
         _dev = dev;
-        UHD_ASSERT_THROW(libusb_open(_dev->get(), &_handle) == 0);
+        // [PHASE3-FDPORT P3] Android: the device was created by wrapping
+        // an app-provided fd via libusb_wrap_sys_device, which already
+        // returned an open handle. Adopt it; do NOT libusb_open (the
+        // context has NO_DEVICE_DISCOVERY and the fd is already claimed).
+        if (_dev->get_sys_handle() != nullptr) {
+            _handle = _dev->get_sys_handle();
+        } else {
+            UHD_ASSERT_THROW(libusb_open(_dev->get(), &_handle) == 0);
+        }
     }
 
     ~libusb_device_handle_impl(void) override;
@@ -472,6 +543,29 @@ std::vector<usb_device_handle::sptr> usb_device_handle::get_device_list(
     const std::vector<usb_device_handle::vid_pid_pair_t>& vid_pid_pair_list)
 {
     std::vector<usb_device_handle::sptr> handles;
+
+    // [PHASE3-FDPORT P4] Android: no bus enumeration. Wrap the single
+    // app-provided fd into one synthetic handle and return it (vid/pid
+    // filtering is moot - there is exactly one device). Replaces the
+    // fork's libusb_get_device2(usbfs_path) + libusb_open2 path with the
+    // standard upstream libusb_wrap_sys_device.
+    if (usb_device_handle::get_android_fd() >= 0) {
+        libusb::session::sptr sess = libusb::session::get_global_session();
+        libusb_device_handle* sys_handle = nullptr;
+        const int wret = libusb_wrap_sys_device(sess->get_context(),
+            static_cast<intptr_t>(usb_device_handle::get_android_fd()),
+            &sys_handle);
+        if (wret != 0 || sys_handle == nullptr) {
+            UHD_LOGGER_ERROR("USB")
+                << "libusb_wrap_sys_device failed: " << libusb_error_name(wret);
+            return handles;
+        }
+        libusb_device* sys_dev = libusb_get_device(sys_handle);
+        libusb::device::sptr dev(new libusb_device_impl(sys_dev, sys_handle));
+        handles.push_back(libusb::special_handle::make(dev));
+        return handles;
+    }
+
     libusb::device_list::sptr dev_list = libusb::device_list::make();
     for (size_t iter = 0; iter < vid_pid_pair_list.size(); ++iter) {
         for (size_t i = 0; i < dev_list->size(); i++) {

@@ -11,6 +11,11 @@
 #    include <windows.h>
 #elif defined(__OpenBSD__)
 #    include <glob.h>
+#elif defined(__ANDROID__)
+// [PHASE3-FDPORT P9] Bionic has no <wordexp.h>. Not part of the fd
+// surface — a general Android-build-portability gap the 3.15-era fork
+// also had to handle. The recorder uses only absolute /sdcard paths +
+// the app-provided outfile; no shell/var/tilde expansion is required.
 #else
 #    include <wordexp.h>
 #endif
@@ -29,6 +34,9 @@ std::string uhd::path_expandvars(const std::string& path)
         return path;
     }
     return std::string(result, result + result_len);
+#elif defined(__ANDROID__)
+    // [PHASE3-FDPORT P9] no wordexp on Bionic; identity expansion.
+    return path;
 #elif defined(__OpenBSD__)
     glob_t p;
     std::string return_value;

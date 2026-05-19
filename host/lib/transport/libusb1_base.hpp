@@ -85,6 +85,15 @@ public:
 
     //! get the underlying device pointer
     virtual libusb_device* get(void) const = 0;
+
+    // [PHASE3-FDPORT P2] When this device was created by wrapping an
+    // Android raw fd (libusb_wrap_sys_device), the device handle already
+    // exists and must be adopted rather than re-opened with libusb_open.
+    // Returns nullptr for normally-enumerated devices.
+    virtual libusb_device_handle* get_sys_handle(void) const
+    {
+        return nullptr;
+    }
 };
 
 /*!

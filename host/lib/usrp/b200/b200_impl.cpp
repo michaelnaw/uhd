@@ -176,6 +176,18 @@ std::vector<usb_device_handle::sptr> get_b200_device_handles(const device_addr_t
     return usb_device_handle::get_device_list(vid_pid_pair_list);
 }
 
+// [PHASE3-FDPORT P5] Android raw-fd bring-up: lift fd/usbfs_path out of
+// the device_addr (app passes "type=b200,fd=<n>,usbfs_path=<path>") and
+// register it with the libusb backend before any get_device_list call.
+// Idempotent; safe to call from both b200_find and the b200_impl ctor.
+static void b200_apply_android_fd(const device_addr_t& hint)
+{
+    if (hint.has_key("fd") and hint.has_key("usbfs_path")) {
+        usb_device_handle::set_android_fd(
+            std::stoi(hint.get("fd")), hint.get("usbfs_path"));
+    }
+}
+
 static device_addrs_t b200_find(const device_addr_t& hint)
 {
     device_addrs_t b200_addrs;
@@ -183,6 +195,8 @@ static device_addrs_t b200_find(const device_addr_t& hint)
     // return an empty list of addresses when type is set to non-b200
     if (hint.has_key("type") and hint["type"] != "b200")
         return b200_addrs;
+
+    b200_apply_android_fd(hint); // [PHASE3-FDPORT P5]
 
     // return an empty list of addresses when product is set to non-B2XX
     if (hint.has_key("product")) {
@@ -314,6 +328,8 @@ b200_impl::b200_impl(
     _type                 = device::USRP;
     const fs_path mb_path = "/mboards/0";
 
+    b200_apply_android_fd(device_addr); // [PHASE3-FDPORT P5]
+
     // try to match the given device address with something on the USB bus
     uint16_t vid       = B200_VENDOR_ID;
     uint16_t pid       = B200_PRODUCT_ID;
@@ -378,15 +394,23 @@ b200_impl::b200_impl(
     std::vector<usb_device_handle::sptr> device_list =
         usb_device_handle::get_device_list(vid_pid_pair_list);
 
-    // locate the matching handle in the device list
-    for (usb_device_handle::sptr dev_handle : device_list) {
-        try {
-            if (dev_handle->get_serial() == device_addr["serial"]) {
-                handle = dev_handle;
-                break;
+    // [PHASE3-FDPORT P5] Android: get_device_list wrapped the single
+    // app-provided fd; the args string carries no serial, so take that
+    // one handle directly instead of serial-matching.
+    if (usb_device_handle::get_android_fd() >= 0) {
+        UHD_ASSERT_THROW(not device_list.empty());
+        handle = device_list.front();
+    } else {
+        // locate the matching handle in the device list
+        for (usb_device_handle::sptr dev_handle : device_list) {
+            try {
+                if (dev_handle->get_serial() == device_addr["serial"]) {
+                    handle = dev_handle;
+                    break;
+                }
+            } catch (const uhd::exception&) {
+                continue;
             }
-        } catch (const uhd::exception&) {
-            continue;
         }
     }
     UHD_ASSERT_THROW(handle.get() != NULL); // better be found

@@ -41,6 +41,12 @@ uint32_t get_host_id()
         sizeof(szFileSysName));
 
     return uint32_t(dwSerialNumber);
+#elif defined(__ANDROID__)
+    // [PHASE3-FDPORT P9] Bionic has no gethostid(). Mirrors the fork's
+    // guard (general Android portability, not the fd surface). host_id
+    // only feeds get_process_hash() (a temp-file disambiguator) — 0 is
+    // acceptable on single-device Android.
+    return 0;
 #else
     return uint32_t(gethostid());
 #endif

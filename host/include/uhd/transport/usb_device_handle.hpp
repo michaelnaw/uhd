@@ -81,6 +81,15 @@ public:
     static std::vector<usb_device_handle::sptr> get_device_list(
         const std::vector<usb_device_handle::vid_pid_pair_t>& vid_pid_pair_list);
 
+    // [PHASE3-FDPORT P1] Android raw-fd bring-up. Additive static hooks
+    // (no change to the public vid_pid_pair_t typedef). When an fd is set,
+    // the libusb backend skips bus enumeration and wraps this fd via the
+    // modern upstream libusb_wrap_sys_device path. Set from b200 device_addr
+    // parse before any get_device_list call. One fd per process (matches
+    // UHD's device::make weak_ptr-cache single-device assumption).
+    static void set_android_fd(int fd, const std::string& usbfs_path);
+    static int get_android_fd();
+    static std::string get_android_usbfs_path();
 
 }; // namespace usb
 
