@@ -436,6 +436,29 @@ std::string uhd::get_images_dir(const std::string& search_paths)
         }
     }
 
+#if defined(__ANDROID__)
+    /* [PHASE3-FDPORT P8/Decision-C] Mainline 4.10 uses RELATIVE image
+     * names (B200_FW_FILE_NAME="usrp_b200_fw.hex") resolved here; it has
+     * NO fork-style hardcoded /sdcard/uhd/ path. On Android the
+     * package-share fallback below is meaningless (no install prefix),
+     * so an unset UHD_IMAGES_DIR yields "no images directory" and
+     * b200_find silently finds nothing. The spike proved the fix as an
+     * app-side setenv(UHD_IMAGES_DIR,"/sdcard/uhd",1); fold it into UHD
+     * here as a default (an explicit UHD_IMAGES_DIR still takes
+     * precedence above) so the recorder needs no change at Layer 1.
+     * Provisioning the version-matched images at this path is Layer 4b. */
+    {
+        const char* explicit_env = std::getenv("UHD_IMAGES_DIR");
+        const bool env_unset = (explicit_env == nullptr || explicit_env[0] == '\0');
+        if (env_unset) {
+            static const char* const kAndroidImagesDir = "/sdcard/uhd";
+            if (fs::is_directory(fs::path(kAndroidImagesDir))) {
+                return std::string(kAndroidImagesDir);
+            }
+        }
+    }
+#endif
+
     /* On Windows systems, we may need to modify the `search_paths` parameter
      * (see below). Making a local copy for const correctness. */
     std::string _search_paths = search_paths;
