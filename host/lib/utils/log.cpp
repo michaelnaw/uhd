@@ -24,6 +24,15 @@
 #ifdef HAVE_DPDK
 #    include <uhdlib/transport/dpdk/common.hpp>
 #endif
+// [PHASE3-FDPORT P7] On Android the console/file backends are effectively
+// /dev/null for an app (no stdio, no writable cwd). The 3.15-era Bastibl
+// fork carried an #if ANDROID ALOG path; mainline 4.10 has none, so UHD
+// (incl. the P1-P5 fd bring-up) logs silently. Re-introduce a logcat
+// backend as a default logger. Toolchain-resident so the recorder stays
+// unchanged at Layer 1 (invariant #7).
+#if defined(__ANDROID__)
+#    include <android/log.h>
+#endif
 
 namespace pt = boost::posix_time;
 
@@ -160,6 +169,44 @@ void console_log(const uhd::log::logging_info& log_info)
     std::clog << log_buffer.str();
 }
 
+#if defined(__ANDROID__)
+// [PHASE3-FDPORT P7] logcat backend. Format mirrors the spike-proven
+// fdspike shim ("[file:line component] message"); severity is mapped to
+// the matching Android log priority so `adb logcat -s uhd` filters work.
+void android_log(const uhd::log::logging_info& log_info)
+{
+    int prio = ANDROID_LOG_INFO;
+    switch (log_info.verbosity) {
+        case uhd::log::trace:
+        case uhd::log::debug:
+            prio = ANDROID_LOG_DEBUG;
+            break;
+        case uhd::log::info:
+            prio = ANDROID_LOG_INFO;
+            break;
+        case uhd::log::warning:
+            prio = ANDROID_LOG_WARN;
+            break;
+        case uhd::log::error:
+            prio = ANDROID_LOG_ERROR;
+            break;
+        case uhd::log::fatal:
+            prio = ANDROID_LOG_FATAL;
+            break;
+        default:
+            prio = ANDROID_LOG_INFO;
+            break;
+    }
+    __android_log_print(prio,
+        "uhd",
+        "[%s:%u %s] %s",
+        path_to_filename(log_info.file).c_str(),
+        log_info.line,
+        log_info.component.c_str(),
+        log_info.message.c_str());
+}
+#endif
+
 /*! Helper class to implement file logging
  *
  * The class holds references to the file stream object, and handles closing
@@ -211,6 +258,9 @@ private:
 
 #define UHD_CONSOLE_LOGGER_KEY "console"
 #define UHD_FILE_LOGGER_KEY    "file"
+#if defined(__ANDROID__)
+#    define UHD_ANDROID_LOGGER_KEY "logcat"
+#endif
 
 class log_resource
 {
@@ -241,6 +291,9 @@ public:
         // Setup default loggers (console and file)
         _setup_console_logging();
         _setup_file_logging();
+#if defined(__ANDROID__)
+        _setup_android_logging();
+#endif
 
         // On boot, we print the current UHD version info:
         {
@@ -466,6 +519,22 @@ private:
         _loggers[UHD_CONSOLE_LOGGER_KEY] = level_logfn_pair{console_level, &console_log};
 #endif
     }
+
+#if defined(__ANDROID__)
+    void _setup_android_logging()
+    {
+        // Default to trace (the spike-proven level — full fd-bring-up
+        // path visible in logcat). Operationally narrowable via the
+        // standard UHD_LOG_LEVEL env var without an app rebuild.
+        uhd::log::severity_level android_level = uhd::log::trace;
+        const char* log_level_env = std::getenv("UHD_LOG_LEVEL");
+        if (log_level_env != NULL && log_level_env[0] != '\0') {
+            android_level = _get_log_level(log_level_env, android_level);
+        }
+        _loggers[UHD_ANDROID_LOGGER_KEY] =
+            level_logfn_pair{android_level, &android_log};
+    }
+#endif
 
     void _setup_file_logging()
     {
